@@ -15,6 +15,11 @@ import {
 } from 'lucide-react';
 import type { HorseEntry, RaceProgram, RaceResult } from '../types/racing';
 import { soundEngine } from '../engine/soundEngine';
+import {
+  type JraCourseLayout,
+  resolveJraCourseLayout,
+  trackToWorld,
+} from '../engine/courseLayouts';
 
 interface RaceTrackViewProps {
   program: RaceProgram;
@@ -28,11 +33,6 @@ interface RaceTrackViewProps {
 
 type ViewMode = '3D' | '2D';
 type CameraMode = 'auto' | 'overhead' | 'lock';
-
-// オーバルトラックの定数（race_3d_simulator.py 準拠）
-const TRACK_RZ = 26;
-const STRAIGHT_LEN = 46;
-const TOTAL_LOOP_LEN = 2 * STRAIGHT_LEN + 2 * Math.PI * TRACK_RZ;
 
 function easeInOut(t: number): number {
   const c = Math.max(0, Math.min(1, t));
@@ -96,7 +96,6 @@ function computeHorseRaceState(
     laneBase = 0.62 + (idx % 3) * 0.12;
   }
 
-  // 確定着順・着差(finishOffset)へ収束させる
   const finishGap = -horse.finishOffset * 0.013;
   const midBlend = finishGap + paceEndBoost * 0.35;
 
@@ -117,7 +116,6 @@ function computeHorseRaceState(
     relPos = (1 - t) * spurtMid + t * finishGap;
   }
 
-  // ゴール直前では揺らぎをゼロに収束させ、確定着順と完全一致させる
   const waveFade = 1.0 - Math.max(0, (prog - 0.88) / 0.12);
   const wave = Math.sin(prog * 18.0 + horse.uma * 1.7) * 0.0022 * waveFade;
   const trackProg = Math.max(0.0, prog * 0.96 + 0.02 + relPos + wave);
@@ -129,57 +127,6 @@ function computeHorseRaceState(
   const laneRatio = Math.max(0.08, Math.min(0.92, laneBase + spurtWide));
 
   return { trackProg, laneRatio };
-}
-
-function trackToWorld(
-  trackProg: number,
-  laneRatio: number,
-  direction: RaceProgram['direction']
-): { x: number; z: number; yaw: number } {
-  const dirSign = direction === '左' ? -1 : 1;
-  const laneOffset = laneRatio * 11.5;
-
-  if (direction === '直線') {
-    const x = -60 + trackProg * 120;
-    const z = -5.5 + laneRatio * 11.0;
-    return { x, z, yaw: 0 };
-  }
-
-  const s = trackProg * 0.96 * TOTAL_LOOP_LEN;
-  const halfS = STRAIGHT_LEN / 2;
-  const r = TRACK_RZ + laneOffset;
-  const arcLen = Math.PI * TRACK_RZ;
-  const sWrap = s % TOTAL_LOOP_LEN;
-
-  if (sWrap < STRAIGHT_LEN) {
-    const u = sWrap / STRAIGHT_LEN;
-    const x = (halfS - u * STRAIGHT_LEN) * dirSign;
-    const z = -r;
-    const yaw = dirSign > 0 ? Math.PI : 0;
-    return { x, z, yaw };
-  } else if (sWrap < STRAIGHT_LEN + arcLen) {
-    const u = (sWrap - STRAIGHT_LEN) / arcLen;
-    const theta = -Math.PI / 2 - u * Math.PI;
-    const cx = -halfS * dirSign;
-    const x = cx + Math.cos(theta) * r * dirSign;
-    const z = Math.sin(theta) * r;
-    const yaw = dirSign > 0 ? Math.PI + u * Math.PI : -u * Math.PI;
-    return { x, z, yaw };
-  } else if (sWrap < 2 * STRAIGHT_LEN + arcLen) {
-    const u = (sWrap - STRAIGHT_LEN - arcLen) / STRAIGHT_LEN;
-    const x = (-halfS + u * STRAIGHT_LEN) * dirSign;
-    const z = r;
-    const yaw = dirSign > 0 ? 0 : Math.PI;
-    return { x, z, yaw };
-  } else {
-    const u = (sWrap - 2 * STRAIGHT_LEN - arcLen) / arcLen;
-    const theta = Math.PI / 2 - u * Math.PI;
-    const cx = halfS * dirSign;
-    const x = cx + Math.cos(theta) * r * dirSign;
-    const z = Math.sin(theta) * r;
-    const yaw = dirSign > 0 ? u * Math.PI : Math.PI - u * Math.PI;
-    return { x, z, yaw };
-  }
 }
 
 function createNumberSprite(horse: HorseEntry, isBet: boolean): THREE.Sprite {
@@ -221,90 +168,200 @@ function createNumberSprite(horse: HorseEntry, isBet: boolean): THREE.Sprite {
   return sp;
 }
 
-interface HorseRig {
-  root: THREE.Group;
-  neckGroup: THREE.Group;
-  jockeyGroup: THREE.Group;
-  legs: THREE.Group[];
+function createFurlongSignSprite(label: string): THREE.Sprite {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 64;
+  const g = c.getContext('2d')!;
+  g.fillStyle = '#1b5e20';
+  g.strokeStyle = '#ffffff';
+  g.lineWidth = 4;
+  g.fillRect(4, 4, 120, 56);
+  g.strokeRect(4, 4, 120, 56);
+  g.fillStyle = '#ffffff';
+  g.font = 'bold 28px Meiryo';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(label, 64, 34);
+  const tex = new THREE.CanvasTexture(c);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex }));
+  sp.scale.set(3.2, 1.6, 1);
+  return sp;
 }
 
-function buildStylizedHorseMesh(horse: HorseEntry, isBet: boolean): HorseRig {
+interface HorseRig {
+  root: THREE.Group;
+  bodyPitchGroup: THREE.Group;
+  neckGroup: THREE.Group;
+  tail: THREE.Mesh;
+  jockeyGroup: THREE.Group;
+  whipArm: THREE.Group;
+  upperLegs: THREE.Group[];
+  lowerLegs: THREE.Group[];
+}
+
+/**
+ * 多関節3D競走馬モデル（丸みのある馬体＋2段関節ギャロップ＋騎手ムチ動作）
+ */
+function buildArticulatedHorseMesh(horse: HorseEntry, isBet: boolean): HorseRig {
   const root = new THREE.Group();
-  const bodyMat = new THREE.MeshStandardMaterial({ color: horse.coat.bodyHex, roughness: 0.65 });
+  const bodyPitchGroup = new THREE.Group();
+  root.add(bodyPitchGroup);
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: horse.coat.bodyHex, roughness: 0.58 });
   const maneMat = new THREE.MeshStandardMaterial({ color: horse.coat.maneHex, roughness: 0.8 });
-  const silkMat = new THREE.MeshStandardMaterial({ color: horse.wakuColor.hex, roughness: 0.45 });
+  const hoofMat = new THREE.MeshStandardMaterial({ color: 0x1e1b18, roughness: 0.9 });
+  const silkMat = new THREE.MeshStandardMaterial({ color: horse.wakuColor.hex, roughness: 0.42 });
   const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.6 });
   const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5 });
 
-  const torso = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.95, 0.85), bodyMat);
-  torso.position.set(0, 1.45, 0);
-  torso.castShadow = true;
-  root.add(torso);
+  // 丸みのある胴体（胸・胴・腰）
+  const torsoCyl = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.48, 1.55, 12), bodyMat);
+  torsoCyl.rotation.z = Math.PI / 2;
+  torsoCyl.position.set(0, 1.48, 0);
+  torsoCyl.castShadow = true;
+  bodyPitchGroup.add(torsoCyl);
 
+  const chest = new THREE.Mesh(new THREE.SphereGeometry(0.50, 12, 10), bodyMat);
+  chest.position.set(0.76, 1.50, 0);
+  chest.castShadow = true;
+  bodyPitchGroup.add(chest);
+
+  const rump = new THREE.Mesh(new THREE.SphereGeometry(0.50, 12, 10), bodyMat);
+  rump.position.set(-0.76, 1.48, 0);
+  rump.castShadow = true;
+  bodyPitchGroup.add(rump);
+
+  // 首・頭・耳・流星グループ
   const neckGroup = new THREE.Group();
-  neckGroup.position.set(0.95, 1.75, 0);
-  const neck = new THREE.Mesh(new THREE.BoxGeometry(0.55, 1.05, 0.48), bodyMat);
-  neck.position.set(0.2, 0.4, 0);
-  neck.rotation.z = -0.45;
+  neckGroup.position.set(0.86, 1.72, 0);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.32, 1.05, 10), bodyMat);
+  neck.position.set(0.26, 0.42, 0);
+  neck.rotation.z = -0.52;
+  neck.castShadow = true;
   neckGroup.add(neck);
 
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.38, 0.40), bodyMat);
-  head.position.set(0.58, 0.82, 0);
-  head.rotation.z = -0.25;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.32, 0.32), bodyMat);
+  head.position.set(0.66, 0.80, 0);
+  head.rotation.z = -0.35;
   neckGroup.add(head);
 
-  const mane = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.95, 0.14), maneMat);
-  mane.position.set(0.02, 0.48, 0);
-  mane.rotation.z = -0.45;
+  const muzzle = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.15, 0.32, 8), bodyMat);
+  muzzle.rotation.z = Math.PI / 2 + 0.35;
+  muzzle.position.set(0.96, 0.68, 0);
+  neckGroup.add(muzzle);
+
+  // 耳(左右)
+  [-0.10, 0.10].forEach((ez) => {
+    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.20, 6), bodyMat);
+    ear.position.set(0.46, 1.02, ez);
+    ear.rotation.z = -0.15;
+    neckGroup.add(ear);
+  });
+
+  // たてがみ
+  const mane = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.92, 0.10), maneMat);
+  mane.position.set(0.08, 0.48, 0);
+  mane.rotation.z = -0.52;
   neckGroup.add(mane);
-  root.add(neckGroup);
+  bodyPitchGroup.add(neckGroup);
 
-  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.22, 0.20), maneMat);
-  tail.position.set(-1.35, 1.55, 0);
-  tail.rotation.z = 0.5;
-  root.add(tail);
+  // 尻尾
+  const tail = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.14, 0.95, 8), maneMat);
+  tail.position.set(-1.32, 1.44, 0);
+  tail.rotation.z = 0.72;
+  bodyPitchGroup.add(tail);
 
-  const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.58, 0.92), whiteMat);
-  saddle.position.set(-0.05, 1.62, 0);
-  root.add(saddle);
+  // ゼッケン & 鞍
+  const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.88, 0.52, 0.96), whiteMat);
+  saddle.position.set(-0.02, 1.62, 0);
+  bodyPitchGroup.add(saddle);
 
+  // 騎手（前傾モンキー乗り + 動くムチ腕）
   const jockeyGroup = new THREE.Group();
-  jockeyGroup.position.set(0.05, 2.08, 0);
-  const jBody = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.65, 0.48), silkMat);
-  jBody.rotation.z = -0.55;
+  jockeyGroup.position.set(0.08, 2.02, 0);
+  const jBody = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.24, 0.62, 10), silkMat);
+  jBody.rotation.z = -0.78;
+  jBody.position.set(0.12, 0.14, 0);
   jockeyGroup.add(jBody);
-  const jHead = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), silkMat);
-  jHead.position.set(0.32, 0.36, 0);
-  jockeyGroup.add(jHead);
-  const jFace = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 8), skinMat);
-  jFace.position.set(0.37, 0.30, 0);
-  jockeyGroup.add(jFace);
-  root.add(jockeyGroup);
 
-  const legGeo = new THREE.BoxGeometry(0.24, 1.05, 0.22);
-  const legs: THREE.Group[] = [];
+  const jHead = new THREE.Mesh(new THREE.SphereGeometry(0.21, 10, 10), silkMat);
+  jHead.position.set(0.42, 0.36, 0);
+  jockeyGroup.add(jHead);
+
+  const jFace = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), skinMat);
+  jFace.position.set(0.48, 0.29, 0);
+  jockeyGroup.add(jFace);
+
+  const whipArm = new THREE.Group();
+  whipArm.position.set(0.16, 0.22, 0.26);
+  const armMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.42, 6), silkMat);
+  armMesh.position.set(0.16, -0.1, 0);
+  armMesh.rotation.z = 0.8;
+  whipArm.add(armMesh);
+  const whip = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.02, 0.65, 5), hoofMat);
+  whip.position.set(0.32, 0.12, 0);
+  whip.rotation.z = -0.45;
+  whipArm.add(whip);
+  jockeyGroup.add(whipArm);
+  bodyPitchGroup.add(jockeyGroup);
+
+  // 4本脚（上腕・大腿 ＋ 前腕・下腿の2段関節）
+  const upperGeo = new THREE.CylinderGeometry(0.12, 0.09, 0.56, 8);
+  const lowerGeo = new THREE.CylinderGeometry(0.08, 0.06, 0.54, 8);
+  const hoofGeo = new THREE.CylinderGeometry(0.075, 0.085, 0.10, 8);
+
+  const upperLegs: THREE.Group[] = [];
+  const lowerLegs: THREE.Group[] = [];
   const legCoords: [number, number, number][] = [
-    [0.82, 0.98, 0.26],
-    [0.82, 0.98, -0.26],
-    [-0.82, 0.98, 0.26],
-    [-0.82, 0.98, -0.26],
+    [0.74, 1.12, 0.25],
+    [0.74, 1.12, -0.25],
+    [-0.76, 1.12, 0.25],
+    [-0.76, 1.12, -0.25],
   ];
+
   legCoords.forEach((p) => {
-    const legPivot = new THREE.Group();
-    legPivot.position.set(p[0], p[1], p[2]);
-    const legMesh = new THREE.Mesh(legGeo, bodyMat);
-    legMesh.position.set(0, -0.48, 0);
-    legMesh.castShadow = true;
-    legPivot.add(legMesh);
-    root.add(legPivot);
-    legs.push(legPivot);
+    const upperPivot = new THREE.Group();
+    upperPivot.position.set(p[0], p[1], p[2]);
+    const upperMesh = new THREE.Mesh(upperGeo, bodyMat);
+    upperMesh.position.set(0, -0.26, 0);
+    upperMesh.castShadow = true;
+    upperPivot.add(upperMesh);
+
+    const lowerPivot = new THREE.Group();
+    lowerPivot.position.set(0, -0.52, 0);
+    const lowerMesh = new THREE.Mesh(lowerGeo, bodyMat);
+    lowerMesh.position.set(0, -0.25, 0);
+    lowerMesh.castShadow = true;
+    lowerPivot.add(lowerMesh);
+
+    const hoof = new THREE.Mesh(hoofGeo, hoofMat);
+    hoof.position.set(0, -0.53, 0);
+    lowerPivot.add(hoof);
+
+    upperPivot.add(lowerPivot);
+    bodyPitchGroup.add(upperPivot);
+    upperLegs.push(upperPivot);
+    lowerLegs.push(lowerPivot);
   });
 
   const labelSprite = createNumberSprite(horse, isBet);
-  labelSprite.position.set(0, 3.7, 0);
+  labelSprite.position.set(0, 3.75, 0);
   root.add(labelSprite);
 
-  return { root, neckGroup, jockeyGroup, legs };
+  return { root, bodyPitchGroup, neckGroup, tail, jockeyGroup, whipArm, upperLegs, lowerLegs };
+}
+
+/**
+ * JRAコードベースで芝カラーを解決
+ */
+function getTurfPalette(layout: JraCourseLayout): { c1: number; c2: number; css1: string; css2: string } {
+  const isYoushiba = layout.turfType.includes('洋芝');
+  if (isYoushiba) {
+    return { c1: 0x1c7a2e, c2: 0x166626, css1: '#1c7a2e', css2: '#166626' };
+  }
+  return { c1: 0x269237, c2: 0x1f7e2e, css1: '#269237', css2: '#1f7e2e' };
 }
 
 export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
@@ -319,8 +376,19 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvas3dRef = useRef<HTMLCanvasElement>(null);
   const canvas2dRef = useRef<HTMLCanvasElement>(null);
+  const minimapCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const betUmaSet = useMemo(() => new Set(betUmaList), [betUmaList]);
+  const courseLayout = useMemo(
+    () =>
+      resolveJraCourseLayout(
+        program.venue,
+        program.surface,
+        program.distance,
+        program.direction
+      ),
+    [program.venue, program.surface, program.distance, program.direction]
+  );
 
   const [viewMode, setViewMode] = useState<ViewMode>('3D');
   const [cameraMode, setCameraMode] = useState<CameraMode>('auto');
@@ -335,13 +403,10 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
     `まもなく発走！${program.raceName}（${program.surface}${program.distance}m）各馬ゲートイン完了！`
   );
   const [remDistance, setRemDistance] = useState<number>(program.distance);
-  const [top5Board, setTop5Board] = useState<
-    { horse: HorseEntry; rank: number }[]
-  >([]);
+  const [top5Board, setTop5Board] = useState<{ horse: HorseEntry; rank: number }[]>([]);
   const [photoFlash, setPhotoFlash] = useState<boolean>(false);
   const [showResultModal, setShowResultModal] = useState<boolean>(false);
 
-  // アニメーションループ用の可変Ref
   const stateRef = useRef({
     viewMode: '3D' as ViewMode,
     cameraMode: 'auto' as CameraMode,
@@ -349,7 +414,7 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
     isPlaying: true,
     playSpeed: 1.0,
     simProgress: 0.0,
-    gateDelay: 1.2, // ファンファーレ導入時間(秒)
+    gateDelay: 1.2,
     gateOpened: false,
     finishTriggered: false,
     lastHoofTs: 0,
@@ -375,13 +440,11 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
     stateRef.current.playSpeed = playSpeed;
   }, [playSpeed]);
 
-  // ファンファーレ再生
   useEffect(() => {
     const isBig = program.grade === 'GI' || program.grade === 'GII' || program.grade === 'GIII';
     soundEngine.playFanfare(isBig);
   }, [program.id, program.grade]);
 
-  // メインのThree.js + 2D Canvas アニメーションセットアップ
   useEffect(() => {
     const container = containerRef.current;
     const canvas3d = canvas3dRef.current;
@@ -393,133 +456,233 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
     let camera: THREE.PerspectiveCamera | null = null;
     let horseRigs: { horse: HorseEntry; idx: number; rig: HorseRig }[] = [];
 
+    // 3D 芝飛沫 / 砂煙パーティクルプール
+    interface ParticleItem {
+      mesh: THREE.Mesh;
+      vx: number;
+      vy: number;
+      vz: number;
+      life: number;
+    }
+    const particles: ParticleItem[] = [];
+    let particleCursor = 0;
+
+    const isDirt = program.surface === 'ダート';
+    const turfPal = getTurfPalette(courseLayout);
+
     try {
       scene = new THREE.Scene();
       scene.background = new THREE.Color(0x87ceeb);
-      scene.fog = new THREE.Fog(0x9fd8f2, 95, 290);
+      scene.fog = new THREE.Fog(0xa6dcf5, 95, 310);
 
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || 560;
-      camera = new THREE.PerspectiveCamera(50, w / h, 0.5, 500);
+      camera = new THREE.PerspectiveCamera(48, w / h, 0.5, 520);
       renderer = new THREE.WebGLRenderer({ canvas: canvas3d, antialias: true });
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.shadowMap.enabled = true;
 
-      const hemi = new THREE.HemisphereLight(0xffffff, 0x3b5e2b, 0.85);
+      const hemi = new THREE.HemisphereLight(0xffffff, 0x3b5e2b, 0.88);
       scene.add(hemi);
-      const sun = new THREE.DirectionalLight(0xfff8e7, 0.95);
-      sun.position.set(45, 75, 40);
+      const sun = new THREE.DirectionalLight(0xfff8e7, 0.96);
+      sun.position.set(45, 78, 40);
       sun.castShadow = true;
       sun.shadow.mapSize.width = 1024;
       sun.shadow.mapSize.height = 1024;
       scene.add(sun);
 
+      // 大地
       const ground = new THREE.Mesh(
-        new THREE.PlaneGeometry(460, 320),
-        new THREE.MeshLambertMaterial({ color: 0x2e6f30 })
+        new THREE.PlaneGeometry(520, 380),
+        new THREE.MeshLambertMaterial({ color: 0x265e2a })
       );
       ground.rotation.x = -Math.PI / 2;
+      ground.position.y = -0.05;
       ground.receiveShadow = true;
       scene.add(ground);
 
-      const isDirt = program.surface === 'ダート';
-      const railMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.4 });
-
-      if (program.direction === '直線') {
-        const laneMesh = new THREE.Mesh(
-          new THREE.BoxGeometry(150, 0.08, 14),
-          new THREE.MeshStandardMaterial({ color: isDirt ? 0xc8a472 : 0x238c33, roughness: 0.9 })
+      // 遠景の山並み（周囲リング）
+      const mtnMat = new THREE.MeshLambertMaterial({ color: 0x2e6248 });
+      for (let i = 0; i < 24; i++) {
+        const ang = (i / 24) * Math.PI * 2;
+        const distR = 165 + (i % 3) * 18;
+        const mtn = new THREE.Mesh(
+          new THREE.ConeGeometry(28 + (i % 4) * 8, 22 + (i % 3) * 10, 6),
+          mtnMat
         );
-        laneMesh.position.set(0, 0.04, 0);
-        laneMesh.receiveShadow = true;
-        scene.add(laneMesh);
+        mtn.position.set(Math.cos(ang) * distR, 9, Math.sin(ang) * distR * 0.78);
+        scene.add(mtn);
+      }
 
-        const goalPost = new THREE.Mesh(
-          new THREE.BoxGeometry(0.45, 5.5, 0.45),
-          new THREE.MeshStandardMaterial({ color: 0xd32f2f })
-        );
-        goalPost.position.set(57.6, 2.75, -7.2);
-        scene.add(goalPost);
-      } else {
-        const steps = 120;
-        for (let i = 0; i < steps; i++) {
-          const p0 = i / steps;
-          const p1 = (i + 1) / steps;
-          const midIn = trackToWorld(p0 / 0.96, 0.0, program.direction);
-          const midOut = trackToWorld(p0 / 0.96, 1.0, program.direction);
-          const nextIn = trackToWorld(p1 / 0.96, 0.0, program.direction);
-          const segLen = Math.hypot(nextIn.x - midIn.x, nextIn.z - midIn.z) + 0.8;
-          const segMat = new THREE.MeshStandardMaterial({
-            color: isDirt
-              ? i % 2 === 0
-                ? 0xc8a472
-                : 0xbfa06c
-              : i % 2 === 0
-              ? 0x269237
-              : 0x208030,
-            roughness: 0.9,
-          });
-          const seg = new THREE.Mesh(new THREE.BoxGeometry(segLen, 0.08, 12.6), segMat);
-          seg.position.set((midIn.x + midOut.x) / 2, 0.04, (midIn.z + midOut.z) / 2);
-          seg.rotation.y = midIn.yaw;
-          seg.receiveShadow = true;
-          scene.add(seg);
+      const railMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.35 });
+      const steps = courseLayout.direction === '直線' ? 60 : 140;
 
-          if (i % 3 === 0) {
-            const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.1, 6), railMat);
-            post.position.set(midIn.x, 0.55, midIn.z);
-            scene.add(post);
-          }
+      // コース帯（実高低差・おにぎり型・芝ストライプ・白ラチ反映）
+      for (let i = 0; i < steps; i++) {
+        const p0 = i / steps;
+        const p1 = (i + 1) / steps;
+        const midIn = trackToWorld(p0 / 0.96, 0.0, courseLayout);
+        const midOut = trackToWorld(p0 / 0.96, 1.0, courseLayout);
+        const nextMid = trackToWorld(p1 / 0.96, 0.5, courseLayout);
+        const curMid = trackToWorld(p0 / 0.96, 0.5, courseLayout);
+
+        const segLen = Math.hypot(nextMid.x - curMid.x, nextMid.z - curMid.z) + 0.85;
+        const segMat = new THREE.MeshStandardMaterial({
+          color: isDirt
+            ? i % 2 === 0
+              ? 0xc8a472
+              : 0xbba06a
+            : i % 2 === 0
+            ? turfPal.c1
+            : turfPal.c2,
+          roughness: 0.9,
+        });
+        const seg = new THREE.Mesh(new THREE.BoxGeometry(segLen, 0.16, 12.8), segMat);
+        seg.position.set(curMid.x, curMid.y - 0.06, curMid.z);
+        seg.rotation.order = 'YXZ';
+        seg.rotation.y = curMid.yaw;
+        seg.rotation.z = curMid.pitch;
+        seg.receiveShadow = true;
+        scene.add(seg);
+
+        // 内ラチ＆外ラチ支柱
+        if (i % 3 === 0) {
+          const postIn = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.1, 6), railMat);
+          postIn.position.set(midIn.x, midIn.y + 0.55, midIn.z);
+          scene.add(postIn);
+
+          const postOut = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.1, 6), railMat);
+          postOut.position.set(midOut.x, midOut.y + 0.55, midOut.z);
+          scene.add(postOut);
         }
 
-        // ゴール板
-        const gIn = trackToWorld(0.98, -0.05, program.direction);
-        const gOut = trackToWorld(0.98, 1.05, program.direction);
-        const redMat = new THREE.MeshStandardMaterial({ color: 0xe53935 });
-        const postIn = new THREE.Mesh(new THREE.BoxGeometry(0.45, 5.2, 0.45), redMat);
-        postIn.position.set(gIn.x, 2.6, gIn.z);
-        scene.add(postIn);
-        const postOut = new THREE.Mesh(new THREE.BoxGeometry(0.45, 5.2, 0.45), redMat);
-        postOut.position.set(gOut.x, 2.6, gOut.z);
-        scene.add(postOut);
-
-        const gLine = new THREE.Mesh(
-          new THREE.BoxGeometry(0.35, 0.12, 13.5),
-          new THREE.MeshBasicMaterial({ color: 0xffffff })
+        // 内・外水平レールバー
+        const nextIn = trackToWorld(p1 / 0.96, 0.0, courseLayout);
+        const inLen = Math.hypot(nextIn.x - midIn.x, nextIn.z - midIn.z) + 0.2;
+        const railBarIn = new THREE.Mesh(new THREE.BoxGeometry(inLen, 0.10, 0.08), railMat);
+        railBarIn.position.set(
+          (midIn.x + nextIn.x) / 2,
+          (midIn.y + nextIn.y) / 2 + 0.95,
+          (midIn.z + nextIn.z) / 2
         );
-        gLine.position.set((gIn.x + gOut.x) / 2, 0.08, (gIn.z + gOut.z) / 2);
-        scene.add(gLine);
+        railBarIn.rotation.y = midIn.yaw;
+        scene.add(railBarIn);
+      }
 
-        // スタンド & ターフビジョン
-        const stand = new THREE.Mesh(
-          new THREE.BoxGeometry(58, 11, 14),
-          new THREE.MeshStandardMaterial({ color: 0x37474f })
+      // 残りハロン標識 (600m / 400m / 200m)
+      const furlongMarks: [string, number][] = [
+        ['600m', Math.max(0.55, 0.98 - (600 / Math.max(1000, program.distance)) * 0.96)],
+        ['400m', Math.max(0.68, 0.98 - (400 / Math.max(1000, program.distance)) * 0.96)],
+        ['200m', Math.max(0.82, 0.98 - (200 / Math.max(1000, program.distance)) * 0.96)],
+      ];
+      furlongMarks.forEach(([lbl, fProg]) => {
+        const fpIn = trackToWorld(fProg, -0.08, courseLayout);
+        const fpOut = trackToWorld(fProg, 1.05, courseLayout);
+        const sign = createFurlongSignSprite(lbl);
+        sign.position.set(fpIn.x, fpIn.y + 2.6, fpIn.z);
+        scene!.add(sign);
+
+        const pole = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.08, 0.08, 2.2, 6),
+          railMat
         );
-        stand.position.set(0, 5.5, TRACK_RZ + 22);
-        scene.add(stand);
+        pole.position.set(fpIn.x, fpIn.y + 1.1, fpIn.z);
+        scene!.add(pole);
 
+        const fLine = new THREE.Mesh(
+          new THREE.BoxGeometry(0.18, 0.04, 12.2),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 })
+        );
+        fLine.position.set((fpIn.x + fpOut.x) / 2, fpIn.y + 0.05, (fpIn.z + fpOut.z) / 2);
+        fLine.rotation.y = fpIn.yaw;
+        scene!.add(fLine);
+      });
+
+      // 金メダル飾り付きゴール板
+      const gIn = trackToWorld(0.98, -0.06, courseLayout);
+      const gOut = trackToWorld(0.98, 1.06, courseLayout);
+      const redMat = new THREE.MeshStandardMaterial({ color: 0xd32f2f });
+      const goldMat = new THREE.MeshStandardMaterial({ color: 0xffd54f, metalness: 0.5, roughness: 0.3 });
+
+      [gIn, gOut].forEach((gp) => {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.45, 5.4, 0.45), redMat);
+        post.position.set(gp.x, gp.y + 2.7, gp.z);
+        scene!.add(post);
+
+        const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.75, 0.25, 16), goldMat);
+        disc.rotation.x = Math.PI / 2;
+        disc.position.set(gp.x, gp.y + 5.6, gp.z);
+        scene!.add(disc);
+      });
+
+      const gLine = new THREE.Mesh(
+        new THREE.BoxGeometry(0.38, 0.12, 13.5),
+        new THREE.MeshBasicMaterial({ color: 0xffffff })
+      );
+      gLine.position.set((gIn.x + gOut.x) / 2, gIn.y + 0.08, (gIn.z + gOut.z) / 2);
+      gLine.rotation.y = gIn.yaw;
+      scene.add(gLine);
+
+      // 観客スタンド（階層＋色とりどりの観客） & ターフビジョン
+      const standZ = courseLayout.direction === '直線' ? 22 : courseLayout.trackRz + 22;
+      const stand = new THREE.Mesh(
+        new THREE.BoxGeometry(64, 11, 14),
+        new THREE.MeshStandardMaterial({ color: 0x37474f })
+      );
+      stand.position.set(0, 5.5, standZ);
+      scene.add(stand);
+
+      const roof = new THREE.Mesh(
+        new THREE.BoxGeometry(66, 1.2, 16),
+        new THREE.MeshStandardMaterial({ color: 0xeceff1 })
+      );
+      roof.position.set(0, 11.4, standZ - 1);
+      scene.add(roof);
+
+      const crowdColors = [0xef5350, 0xffd54f, 0x64b5f6, 0x81c784];
+      for (let cIdx = 0; cIdx < 36; cIdx++) {
+        const dot = new THREE.Mesh(
+          new THREE.BoxGeometry(0.9, 0.9, 0.9),
+          new THREE.MeshBasicMaterial({ color: crowdColors[cIdx % crowdColors.length] })
+        );
+        dot.position.set(-28 + (cIdx % 18) * 3.3, 2.5 + Math.floor(cIdx / 18) * 2.2, standZ - 7.3);
+        scene.add(dot);
+      }
+
+      if (courseLayout.direction !== '直線') {
         const tvBody = new THREE.Mesh(
           new THREE.BoxGeometry(16, 8, 2),
           new THREE.MeshStandardMaterial({ color: 0x111111 })
         );
         tvBody.position.set(-10, 7, 0);
-        scene.add(tvBody);
+        scene!.add(tvBody);
         const tvScreen = new THREE.Mesh(
           new THREE.PlaneGeometry(14.5, 6.8),
           new THREE.MeshBasicMaterial({ color: 0x1565c0 })
         );
         tvScreen.position.set(-10, 7, 1.05);
-        scene.add(tvScreen);
+        scene!.add(tvScreen);
+      }
+
+      // 芝飛沫 / 砂煙パーティクルプール初期化
+      const pGeo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
+      const pMat = new THREE.MeshBasicMaterial({
+        color: isDirt ? 0xe6d3b1 : 0x81c784,
+      });
+      for (let i = 0; i < 110; i++) {
+        const pm = new THREE.Mesh(pGeo, pMat);
+        pm.visible = false;
+        scene!.add(pm);
+        particles.push({ mesh: pm, vx: 0, vy: 0, vz: 0, life: 0 });
       }
 
       horseRigs = program.horses.map((horse, idx) => {
-        const rig = buildStylizedHorseMesh(horse, betUmaSet.has(horse.uma));
+        const rig = buildArticulatedHorseMesh(horse, betUmaSet.has(horse.uma));
         scene!.add(rig.root);
         return { horse, idx, rig };
       });
     } catch {
-      // WebGL不可時は自動で2Dモードへフォールバック
       setViewMode('2D');
       stateRef.current.viewMode = '2D';
     }
@@ -537,6 +700,279 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
     let rafId = 0;
     let lastTs = performance.now();
     let hudTick = 0;
+
+    // ミニマップ描画ヘルパー
+    const drawMinimap = (
+      states: { horse: HorseEntry; trackProg: number; laneRatio: number }[]
+    ) => {
+      const mc = minimapCanvasRef.current;
+      if (!mc) return;
+      const g = mc.getContext('2d');
+      if (!g) return;
+      const mw = mc.width;
+      const mh = mc.height;
+      g.clearRect(0, 0, mw, mh);
+
+      const cx = mw / 2;
+      const cy = mh / 2 + 4;
+      const scale = Math.min(mw / 150, mh / 88);
+
+      g.save();
+      g.translate(cx, cy);
+      g.strokeStyle = isDirt ? '#c8a472' : '#2e9e44';
+      g.lineWidth = 6;
+      g.lineCap = 'round';
+      g.beginPath();
+      for (let i = 0; i <= 60; i++) {
+        const p = trackToWorld(i / 60 / 0.96, 0.5, courseLayout);
+        if (i === 0) g.moveTo(p.x * scale, p.z * scale);
+        else g.lineTo(p.x * scale, p.z * scale);
+      }
+      if (courseLayout.direction !== '直線') g.closePath();
+      g.stroke();
+
+      // ゴール線
+      const gIn = trackToWorld(0.98, 0.0, courseLayout);
+      const gOut = trackToWorld(0.98, 1.0, courseLayout);
+      g.strokeStyle = '#ef4444';
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(gIn.x * scale, gIn.z * scale);
+      g.lineTo(gOut.x * scale, gOut.z * scale);
+      g.stroke();
+
+      states.forEach((s) => {
+        const p = trackToWorld(s.trackProg, s.laneRatio, courseLayout);
+        const isBet = betUmaSet.has(s.horse.uma);
+        g.fillStyle = s.horse.wakuColor.bg;
+        g.strokeStyle = isBet ? '#facc15' : '#000000';
+        g.lineWidth = isBet ? 2 : 1;
+        g.beginPath();
+        g.arc(p.x * scale, p.z * scale, isBet ? 4.2 : 3.2, 0, Math.PI * 2);
+        g.fill();
+        g.stroke();
+      });
+      g.restore();
+    };
+
+    // 2D SFC ウイニングポスト/ダビスタ風 横スクロール中継描画
+    const draw2DSfcBroadcast = (
+      states: { horse: HorseEntry; trackProg: number; laneRatio: number }[],
+      sorted: { horse: HorseEntry; trackProg: number; laneRatio: number }[],
+      ts: number
+    ) => {
+      const ctx = canvas2d.getContext('2d');
+      if (!ctx) return;
+      const w = (canvas2d.width = container.clientWidth || 840);
+      const h = (canvas2d.height = container.clientHeight || 520);
+
+      const leadProg = sorted[0]?.trackProg ?? stateRef.current.simProgress;
+      const scrollPx = leadProg * 3600;
+      const anchorX = w * 0.70;
+      const skyBottom = Math.round(h * 0.34);
+      const trackTop = skyBottom;
+      const trackBottom = Math.round(h * 0.80);
+      const trackH = trackBottom - trackTop;
+
+      // 1. 青空グラデーション
+      const skyGrad = ctx.createLinearGradient(0, 0, 0, skyBottom);
+      skyGrad.addColorStop(0, '#1c7de1');
+      skyGrad.addColorStop(1, '#82ccf8');
+      ctx.fillStyle = skyGrad;
+      ctx.fillRect(0, 0, w, skyBottom);
+
+      // 2. 遠景山並みパララックス
+      const mOff = (scrollPx * 0.14) % 220;
+      ctx.fillStyle = '#2e6248';
+      for (let mx = -220; mx < w + 220; mx += 220) {
+        const px = mx - mOff;
+        ctx.beginPath();
+        ctx.moveTo(px, skyBottom - 24);
+        ctx.lineTo(px + 110, skyBottom - 78);
+        ctx.lineTo(px + 220, skyBottom - 24);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // 3. 観客スタンド＆観客ドット
+      ctx.fillStyle = '#37474f';
+      ctx.fillRect(0, skyBottom - 44, w, 44);
+      const stOff = (scrollPx * 0.35) % 30;
+      const dotCols = ['#ef5350', '#ffd54f', '#64b5f6', '#81c784'];
+      for (let sx = -30; sx < w + 30; sx += 30) {
+        ctx.fillStyle = '#b0bec5';
+        ctx.fillRect(sx - stOff, skyBottom - 40, 18, 9);
+        ctx.fillStyle = dotCols[Math.abs(Math.floor(sx / 30)) % dotCols.length];
+        ctx.fillRect(sx - stOff + 3, skyBottom - 24, 5, 5);
+        ctx.fillStyle = dotCols[(Math.abs(Math.floor(sx / 30)) + 1) % dotCols.length];
+        ctx.fillRect(sx - stOff + 14, skyBottom - 24, 5, 5);
+      }
+
+      // 4. コース面（芝ストライプ or ダート）
+      ctx.fillStyle = isDirt ? '#c49e6c' : turfPal.css1;
+      ctx.fillRect(0, trackTop, w, trackH);
+      const stripeW = 54;
+      const sOff = scrollPx % (stripeW * 2);
+      ctx.fillStyle = isDirt ? '#b69160' : turfPal.css2;
+      for (let sx = -stripeW * 2; sx < w + stripeW * 2; sx += stripeW * 2) {
+        ctx.fillRect(sx - sOff, trackTop, stripeW, trackH);
+      }
+
+      // 内・外 白ラチ
+      ctx.fillStyle = '#f5f5f5';
+      ctx.fillRect(0, trackTop, w, 5);
+      ctx.fillRect(0, trackBottom - 5, w, 5);
+      const rOff = scrollPx % 44;
+      for (let rx = -44; rx < w + 44; rx += 44) {
+        ctx.fillRect(rx - rOff, trackTop - 8, 4, 12);
+      }
+
+      // 5. ハロン標識 & ゴール板
+      const marks: [string, number][] = [
+        ['600m', Math.max(0.55, 0.98 - (600 / Math.max(1000, program.distance)) * 0.96)],
+        ['400m', Math.max(0.68, 0.98 - (400 / Math.max(1000, program.distance)) * 0.96)],
+        ['200m', Math.max(0.82, 0.98 - (200 / Math.max(1000, program.distance)) * 0.96)],
+      ];
+      marks.forEach(([lbl, hp]) => {
+        const hx = anchorX + (hp - leadProg) * 3600;
+        if (hx > -40 && hx < w + 40) {
+          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(hx, trackTop);
+          ctx.lineTo(hx, trackBottom);
+          ctx.stroke();
+
+          ctx.fillStyle = '#1b5e20';
+          ctx.strokeStyle = '#ffffff';
+          ctx.fillRect(hx - 20, trackTop - 22, 40, 17);
+          ctx.strokeRect(hx - 20, trackTop - 22, 40, 17);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 10px Meiryo';
+          ctx.textAlign = 'center';
+          ctx.fillText(lbl, hx, trackTop - 10);
+        }
+      });
+
+      const goalX = anchorX + (0.98 - leadProg) * 3600;
+      if (goalX > -40 && goalX < w + 40) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(goalX - 3, trackTop, 6, trackH);
+        ctx.fillStyle = '#d32f2f';
+        ctx.fillRect(goalX - 5, trackTop - 36, 10, 38);
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath();
+        ctx.arc(goalX, trackTop - 40, 8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 下部ベース背景
+      ctx.fillStyle = '#0c1328';
+      ctx.fillRect(0, trackBottom, w, h - trackBottom);
+
+      // 6. 各馬を奥行き(laneRatio)順にSFC風ピクセル描画
+      const running =
+        stateRef.current.isPlaying &&
+        stateRef.current.gateDelay === 0 &&
+        stateRef.current.simProgress < 1.0;
+
+      [...states]
+        .sort((a, b) => a.laneRatio - b.laneRatio)
+        .forEach((s) => {
+          const hr = s.horse;
+          const sx = anchorX + (s.trackProg - leadProg) * 3600;
+          const sy = trackTop + 26 + s.laneRatio * (trackH - 52);
+          if (sx < -60 || sx > w + 60) return;
+
+          const phase = ts * 0.02 + hr.uma * 0.8;
+          const legA = running ? Math.sin(phase) * 7 : 0;
+          const legB = running ? Math.cos(phase) * 7 : 0;
+          const bob = running ? Math.abs(Math.sin(phase)) * 2.5 : 0;
+          const y0 = sy - bob;
+          const coatHex = `#${hr.coat.bodyHex.toString(16).padStart(6, '0')}`;
+          const maneHex = `#${hr.coat.maneHex.toString(16).padStart(6, '0')}`;
+          const isBet = betUmaSet.has(hr.uma);
+
+          // 地面影
+          ctx.fillStyle = 'rgba(0,0,0,0.28)';
+          ctx.beginPath();
+          ctx.ellipse(sx, sy + 13, 15, 4, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          // 芝飛沫 / 砂煙パーティクル
+          if (running && Math.floor(ts / 60 + hr.uma) % 2 === 0) {
+            ctx.fillStyle = isDirt ? '#ebd7af' : '#b4dc8c';
+            ctx.fillRect(sx - 22, sy + 9, 3, 3);
+            ctx.fillRect(sx - 28, sy + 11, 2.5, 2.5);
+          }
+
+          // 4本脚
+          ctx.strokeStyle = coatHex;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(sx - 9, y0 + 3);
+          ctx.lineTo(sx - 12 - legA, y0 + 12);
+          ctx.moveTo(sx + 8, y0 + 3);
+          ctx.lineTo(sx + 11 + legA, y0 + 12);
+          ctx.stroke();
+
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(sx - 6, y0 + 3);
+          ctx.lineTo(sx - 7 + legB, y0 + 12);
+          ctx.moveTo(sx + 10, y0 + 3);
+          ctx.lineTo(sx + 9 - legB, y0 + 12);
+          ctx.stroke();
+
+          // 尻尾
+          ctx.strokeStyle = maneHex;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(sx - 12, y0 - 1);
+          ctx.lineTo(sx - 20, y0 + 4 + legA * 0.4);
+          ctx.stroke();
+
+          // 胴体
+          ctx.fillStyle = coatHex;
+          ctx.beginPath();
+          ctx.roundRect(sx - 13, y0 - 4, 25, 9, 4);
+          ctx.fill();
+
+          // 首・頭
+          const headDy = running ? Math.sin(phase) * 1.5 : 0;
+          ctx.beginPath();
+          ctx.moveTo(sx + 8, y0 - 2);
+          ctx.lineTo(sx + 17, y0 - 12 + headDy);
+          ctx.lineTo(sx + 23, y0 - 8 + headDy);
+          ctx.lineTo(sx + 20, y0 - 4 + headDy);
+          ctx.lineTo(sx + 11, y0 + 2);
+          ctx.closePath();
+          ctx.fill();
+
+          // ゼッケン & 騎手
+          ctx.fillStyle = hr.wakuColor.bg;
+          ctx.fillRect(sx - 6, y0 - 4, 10, 7);
+          ctx.fillRect(sx - 4, y0 - 12, 8, 8);
+          ctx.beginPath();
+          ctx.arc(sx + 3, y0 - 14, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          // 馬名タグ
+          const tagTxt = `${isBet ? '★' : hr.mark}${hr.uma}.${hr.name.slice(0, 4)}`;
+          ctx.font = 'bold 10px Meiryo';
+          const tw = ctx.measureText(tagTxt).width + 8;
+          ctx.fillStyle = isBet ? 'rgba(66,32,6,0.9)' : 'rgba(12,18,40,0.85)';
+          ctx.strokeStyle = isBet ? '#facc15' : hr.wakuColor.bg;
+          ctx.lineWidth = isBet ? 2 : 1;
+          ctx.fillRect(sx - tw / 2, y0 - 32, tw, 13);
+          ctx.strokeRect(sx - tw / 2, y0 - 32, tw, 13);
+
+          ctx.fillStyle = isBet ? '#fde047' : '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tagTxt, sx, y0 - 25.5);
+        });
+    };
 
     const animate = (ts: number) => {
       const dt = Math.min(0.05, (ts - lastTs) / 1000.0);
@@ -562,7 +998,7 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
 
       const states = program.horses.map((horse, idx) => {
         const hs = computeHorseRaceState(horse, idx, st.simProgress, program.predictedPace);
-        const world = trackToWorld(hs.trackProg, hs.laneRatio, program.direction);
+        const world = trackToWorld(hs.trackProg, hs.laneRatio, courseLayout);
         return { horse, trackProg: hs.trackProg, laneRatio: hs.laneRatio, world };
       });
 
@@ -571,24 +1007,67 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
       // 3D描画
       if (st.viewMode === '3D' && renderer && scene && camera) {
         const running = st.isPlaying && st.gateDelay === 0 && st.simProgress < 1.0;
-        const gallopSpeed = 0.018 * (st.simProgress > 0.72 ? 1.35 : 1.0);
+        const gallopSpeed = 0.020 * (st.simProgress > 0.72 ? 1.35 : 1.0);
 
         states.forEach((s, i) => {
           const item = horseRigs[i];
           if (!item) return;
           const b = item.rig;
-          b.root.position.set(s.world.x, 0, s.world.z);
+          b.root.position.set(s.world.x, s.world.y, s.world.z);
           b.root.rotation.y = s.world.yaw;
 
           const phase = ts * gallopSpeed + s.horse.uma * 0.9;
-          b.root.position.y = running ? Math.abs(Math.sin(phase)) * 0.18 : 0;
-          b.neckGroup.rotation.z = running ? Math.sin(phase) * 0.14 : 0;
-          b.jockeyGroup.position.y = 2.08 + (running ? Math.cos(phase) * 0.06 : 0);
-          b.legs[0].rotation.z = running ? Math.sin(phase) * 0.75 : 0;
-          b.legs[1].rotation.z = running ? Math.sin(phase + 0.5) * 0.75 : 0;
-          b.legs[2].rotation.z = running ? -Math.sin(phase) * 0.75 : 0;
-          b.legs[3].rotation.z = running ? -Math.sin(phase + 0.5) * 0.75 : 0;
+          const bounce = running ? Math.abs(Math.sin(phase)) * 0.16 : 0;
+          b.bodyPitchGroup.position.y = bounce;
+          b.bodyPitchGroup.rotation.z = s.world.pitch + (running ? Math.cos(phase) * 0.05 : 0);
+          b.neckGroup.rotation.z = running ? Math.sin(phase) * 0.16 : 0;
+          b.tail.rotation.z = 0.72 + (running ? Math.sin(phase * 1.2) * 0.18 : 0);
+          b.jockeyGroup.position.y = 2.02 + (running ? Math.cos(phase) * 0.06 : 0);
+
+          // 直線でムチ動作
+          if (running && st.simProgress > 0.70) {
+            b.whipArm.rotation.z = Math.sin(phase * 1.8) * 0.65;
+          } else {
+            b.whipArm.rotation.z = 0;
+          }
+
+          // 2段関節ギャロップ
+          const legOffsets = [0, 0.55, Math.PI, Math.PI + 0.55];
+          legOffsets.forEach((lo, li) => {
+            const uAngle = running ? Math.sin(phase + lo) * 0.68 : 0;
+            const lAngle = running ? Math.min(0, Math.cos(phase + lo) * 0.85 - 0.15) : 0;
+            b.upperLegs[li].rotation.z = uAngle;
+            b.lowerLegs[li].rotation.z = lAngle;
+          });
+
+          // 芝飛沫 / 砂煙パーティクル放出
+          if (running && Math.random() < 0.35 && particles.length > 0) {
+            const p = particles[particleCursor % particles.length];
+            particleCursor++;
+            p.mesh.visible = true;
+            const backX = s.world.x - Math.cos(s.world.yaw) * 1.2;
+            const backZ = s.world.z + Math.sin(s.world.yaw) * 1.2;
+            p.mesh.position.set(backX, s.world.y + 0.15, backZ);
+            p.vx = -Math.cos(s.world.yaw) * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5);
+            p.vy = 1.6 + Math.random() * 1.8;
+            p.vz = Math.sin(s.world.yaw) * (2.5 + Math.random() * 2.5) + (Math.random() - 0.5);
+            p.life = 0.42;
+          }
         });
+
+        // パーティクル更新
+        for (const p of particles) {
+          if (!p.mesh.visible) continue;
+          p.life -= dt;
+          if (p.life <= 0) {
+            p.mesh.visible = false;
+            continue;
+          }
+          p.vy -= 7.5 * dt;
+          p.mesh.position.x += p.vx * dt;
+          p.mesh.position.y += p.vy * dt;
+          p.mesh.position.z += p.vz * dt;
+        }
 
         let targetState = sorted[0];
         if (st.cameraMode === 'lock') {
@@ -598,100 +1077,40 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
 
         if (targetState) {
           const tx = targetState.world.x;
+          const ty = targetState.world.y;
           const tz = targetState.world.z;
           const yaw = targetState.world.yaw;
-          const camGoalPos = new THREE.Vector3(tx, 16, tz + 26);
+          const camGoalPos = new THREE.Vector3(tx, ty + 16, tz + 26);
 
           if (st.cameraMode === 'overhead') {
-            camGoalPos.set(0, 88, 52);
+            camGoalPos.set(0, 92, 54);
             camera.position.lerp(camGoalPos, 0.08);
             camera.lookAt(0, 0, 0);
           } else if (st.cameraMode === 'lock') {
             const backX = tx - Math.cos(yaw) * 11.5;
             const backZ = tz + Math.sin(yaw) * 11.5 + 4.5;
-            camGoalPos.set(backX, 5.2, backZ);
+            camGoalPos.set(backX, ty + 5.2, backZ);
             camera.position.lerp(camGoalPos, 0.12);
-            camera.lookAt(tx, 1.8, tz);
+            camera.lookAt(tx, ty + 1.8, tz);
           } else {
             if (st.simProgress < 0.25) {
-              camGoalPos.set(tx + 10, 9.5, tz - 16);
+              camGoalPos.set(tx + 10, ty + 9.5, tz - 16);
             } else if (st.simProgress < 0.62) {
-              camGoalPos.set(tx * 0.65, 22, tz + 30);
+              camGoalPos.set(tx * 0.65, ty + 22, tz + 30);
             } else if (st.simProgress < 0.85) {
-              camGoalPos.set(tx - 11, 7.5, tz + 15);
+              camGoalPos.set(tx - 11, ty + 7.5, tz + 15);
             } else {
-              camGoalPos.set(tx + 14, 5.8, tz + 11.5);
+              camGoalPos.set(tx + 14, ty + 5.8, tz + 11.5);
             }
             camera.position.lerp(camGoalPos, 0.08);
-            camera.lookAt(tx, 1.6, tz);
+            camera.lookAt(tx, ty + 1.6, tz);
           }
         }
         renderer.render(scene, camera);
       } else {
-        // 2D 60fps 俯瞰描画
-        const ctx = canvas2d.getContext('2d');
-        if (ctx) {
-          const w = (canvas2d.width = container.clientWidth || 800);
-          const h = (canvas2d.height = container.clientHeight || 540);
-          ctx.fillStyle = '#0c1d14';
-          ctx.fillRect(0, 0, w, h);
-
-          const cx = w / 2;
-          const cy = h / 2 + 10;
-          const scale = Math.min(w / 145, h / 95);
-
-          ctx.save();
-          ctx.translate(cx, cy);
-          ctx.lineCap = 'round';
-          ctx.strokeStyle = program.surface === 'ダート' ? '#c8a472' : '#269237';
-          ctx.lineWidth = 13 * scale;
-          ctx.beginPath();
-          for (let i = 0; i <= 120; i++) {
-            const p = trackToWorld(i / 120 / 0.96, 0.5, program.direction);
-            if (i === 0) ctx.moveTo(p.x * scale, p.z * scale);
-            else ctx.lineTo(p.x * scale, p.z * scale);
-          }
-          if (program.direction !== '直線') ctx.closePath();
-          ctx.stroke();
-
-          const gIn = trackToWorld(0.98, 0.0, program.direction);
-          const gOut = trackToWorld(0.98, 1.0, program.direction);
-          ctx.strokeStyle = '#ef4444';
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.moveTo(gIn.x * scale, gIn.z * scale);
-          ctx.lineTo(gOut.x * scale, gOut.z * scale);
-          ctx.stroke();
-
-          states.forEach((s) => {
-            const x = s.world.x * scale;
-            const y = s.world.z * scale;
-            const hr = s.horse;
-            const isBet = betUmaSet.has(hr.uma);
-            ctx.fillStyle = hr.wakuColor.bg;
-            ctx.strokeStyle = isBet ? '#facc15' : '#111827';
-            ctx.lineWidth = isBet ? 3.5 : 1.5;
-            ctx.beginPath();
-            ctx.arc(x, y, isBet ? 10 : 8, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-
-            ctx.fillStyle = hr.wakuColor.fg;
-            ctx.font = 'bold 10px Meiryo';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(String(hr.uma), x, y);
-
-            ctx.fillStyle = isBet ? '#fde047' : '#ffffff';
-            ctx.font = 'bold 10px Meiryo';
-            ctx.textAlign = 'left';
-            ctx.fillText(`${isBet ? '★' : hr.mark}${hr.name.slice(0, 5)}`, x + 12, y + 1);
-          });
-          ctx.restore();
-        }
+        draw2DSfcBroadcast(states, sorted, ts);
       }
 
-      // 蹄の音
       if (st.isPlaying && st.gateDelay === 0 && st.simProgress < 0.98) {
         const interval = st.simProgress > 0.72 ? 125 : 180;
         if (ts - st.lastHoofTs > interval) {
@@ -700,9 +1119,9 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
         }
       }
 
-      // HUD更新（約12fpsに間引いてReact再描画負荷を抑制）
       hudTick++;
-      if (hudTick % 5 === 0 || st.simProgress >= 0.975) {
+      if (hudTick % 4 === 0 || st.simProgress >= 0.975) {
+        drawMinimap(states);
         setProgressUI(Math.round(st.simProgress * 1000));
         const rem = Math.max(
           0,
@@ -752,7 +1171,9 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
           setShowResultModal(true);
           onRaceFinished();
           if (result.totalPayout > 0) {
-            soundEngine.playWinJingle(result.totalPayout >= result.totalInvest * 3 || result.bestHitOdds >= 50);
+            soundEngine.playWinJingle(
+              result.totalPayout >= result.totalInvest * 3 || result.bestHitOdds >= 50
+            );
           }
         }, 650);
       }
@@ -769,7 +1190,7 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
         renderer.dispose();
       }
     };
-  }, [program, betUmaSet, result, onRaceFinished]);
+  }, [program, betUmaSet, courseLayout, result, onRaceFinished]);
 
   const handleRestart = () => {
     soundEngine.playClick();
@@ -808,7 +1229,6 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
       ref={containerRef}
       className="relative w-full h-[calc(100vh-110px)] min-h-[540px] rounded-xl overflow-hidden border border-amber-500/40 bg-slate-950 shadow-2xl select-none"
     >
-      {/* 3D & 2D Canvas */}
       <canvas
         ref={canvas3dRef}
         className={`absolute inset-0 w-full h-full ${viewMode === '3D' ? 'block' : 'hidden'}`}
@@ -818,7 +1238,6 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
         className={`absolute inset-0 w-full h-full ${viewMode === '2D' ? 'block' : 'hidden'}`}
       />
 
-      {/* 写真判定フラッシュ */}
       <div
         className={`absolute inset-0 bg-white pointer-events-none z-30 transition-opacity duration-200 ${
           photoFlash ? 'opacity-75' : 'opacity-0'
@@ -827,30 +1246,42 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
 
       {/* テレビ中継風トップHUD */}
       <div className="absolute top-3 left-3 right-3 flex flex-col sm:flex-row justify-between items-start gap-2 z-20 pointer-events-none">
-        <div className="bg-slate-950/90 border border-amber-400/50 border-l-4 border-l-amber-400 rounded-lg px-3.5 py-2.5 shadow-xl pointer-events-auto max-w-md">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="px-2 py-0.5 text-[11px] font-black rounded bg-amber-500 text-slate-950">
-              {program.grade}
-            </span>
-            <span className="text-sm sm:text-base font-extrabold text-white">
-              {program.venue} {program.raceNumber}R {program.raceName}
-            </span>
-            {program.jpMultiplier > 1 && (
-              <span className="px-2 py-0.5 text-[11px] font-black rounded bg-rose-600 text-white animate-pulse">
-                JP {program.jpMultiplier}x
+        <div className="space-y-2 pointer-events-auto">
+          <div className="bg-slate-950/90 border border-amber-400/50 border-l-4 border-l-amber-400 rounded-lg px-3.5 py-2.5 shadow-xl max-w-md">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="px-2 py-0.5 text-[11px] font-black rounded bg-amber-500 text-slate-950">
+                {program.grade}
               </span>
-            )}
+              <span className="text-sm sm:text-base font-extrabold text-white">
+                {program.venue} {program.raceNumber}R {program.raceName}
+              </span>
+              {program.jpMultiplier > 1 && (
+                <span className="px-2 py-0.5 text-[11px] font-black rounded bg-rose-600 text-white animate-pulse">
+                  JP {program.jpMultiplier}x
+                </span>
+              )}
+            </div>
+            <div className="mt-1 flex items-center gap-2 text-xs text-slate-300 flex-wrap">
+              <span>
+                {program.surface} {program.distance}m ({courseLayout.direction}回り / 直線
+                {courseLayout.straightM}m / 高低差{courseLayout.heightDiffM}m / {program.trackCond})
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/40 font-bold text-[11px]">
+                {phaseLabel}
+              </span>
+              <span className="font-mono font-extrabold text-cyan-300 text-sm">
+                {remDistance === 0 ? '🏁 GOAL!' : `残り ${remDistance}m`}
+              </span>
+            </div>
           </div>
-          <div className="mt-1 flex items-center gap-2.5 text-xs text-slate-300 flex-wrap">
-            <span>
-              {program.surface} {program.distance}m ({program.direction}回り / {program.trackCond})
-            </span>
-            <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/40 font-bold text-[11px]">
-              {phaseLabel}
-            </span>
-            <span className="font-mono font-extrabold text-cyan-300 text-sm">
-              {remDistance === 0 ? '🏁 GOAL!' : `残り ${remDistance}m`}
-            </span>
+
+          {/* JRA実コース ミニマップ */}
+          <div className="hidden sm:block bg-slate-950/85 border border-amber-400/40 rounded-lg p-1.5 w-[176px] shadow-lg">
+            <div className="text-[10px] font-bold text-amber-300 mb-0.5 flex justify-between">
+              <span>🏟️ {courseLayout.venue}コース図</span>
+              <span className="text-slate-400">{courseLayout.turfType}</span>
+            </div>
+            <canvas ref={minimapCanvasRef} width={164} height={78} className="w-full h-auto" />
           </div>
         </div>
 
@@ -933,7 +1364,7 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-xs font-bold transition cursor-pointer"
           >
             <Video className="w-3.5 h-3.5" />
-            {viewMode === '3D' ? '3D中継' : '2D俯瞰'}
+            {viewMode === '3D' ? '3D立体中継' : '2D SFC中継'}
           </button>
 
           <div className="flex items-center gap-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1">
@@ -1024,7 +1455,6 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
               </button>
             </div>
 
-            {/* 払戻サマリー */}
             <div
               className={`rounded-xl p-4 mb-4 border ${
                 result.totalPayout > 0
@@ -1070,7 +1500,6 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
                 </button>
               </div>
 
-              {/* 的中馬券内訳 */}
               {result.settledTickets.some((t) => t.isHit) && (
                 <div className="mt-3 pt-3 border-t border-amber-400/25 space-y-1.5">
                   {result.settledTickets
@@ -1092,7 +1521,6 @@ export const RaceTrackView: React.FC<RaceTrackViewProps> = ({
               )}
             </div>
 
-            {/* 確定着順テーブル (上位5頭) */}
             <table className="w-full text-xs sm:text-sm border-collapse">
               <thead>
                 <tr className="text-sky-300 border-b border-white/15 text-left">

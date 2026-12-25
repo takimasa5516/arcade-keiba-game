@@ -141,7 +141,12 @@ const COURSE_PRESETS: CoursePreset[] = [
   { venue: '阪神', surface: '芝', distance: 1400, direction: '右' },
   { venue: '阪神', surface: 'ダート', distance: 1400, direction: '右' },
   { venue: '新潟', surface: '芝', distance: 1000, direction: '直線' },
+  { venue: '新潟', surface: '芝', distance: 2000, direction: '左' },
   { venue: '中京', surface: 'ダート', distance: 1800, direction: '左' },
+  { venue: '福島', surface: '芝', distance: 2000, direction: '右' },
+  { venue: '小倉', surface: '芝', distance: 1200, direction: '右' },
+  { venue: '札幌', surface: '芝', distance: 2000, direction: '右' },
+  { venue: '函館', surface: '芝', distance: 1800, direction: '右' },
 ];
 
 const RACE_TITLES_BY_GRADE: Record<RaceGrade, string[]> = {
